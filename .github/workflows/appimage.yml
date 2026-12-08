@@ -1,0 +1,72 @@
+# Fork maintenance: every day, merge the original repository (cycalo/Pokopia-Editor) into main,
+# then build the AppImage and publish it on the "latest" release of this fork.
+# Run it by hand from the Actions tab with "Run workflow".
+name: Sync upstream and build AppImage
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: merge
+        name: Merge upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/cycalo/Pokopia-Editor.git
+          git fetch upstream main
+          before=$(git rev-parse HEAD)
+          if ! git merge --no-edit upstream/main; then
+            git merge --abort
+            echo "::error::Conflict with upstream. Merge it by hand (see packaging/linux/README.md)."
+            exit 1
+          fi
+          git push origin main
+          if [ "$(git rev-parse HEAD)" = "$before" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name != 'schedule'
+    # Older Ubuntu = older glibc = the AppImage runs on more distributions
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libxcb-cursor0 libegl1 libfuse2
+      - name: Build
+        run: bash packaging/linux/build-appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokopiaEditor-AppImage
+          path: dist/PokopiaEditor-x86_64.AppImage
+      - name: Publish to the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || \
+            gh release create latest --title "Latest Linux build" --notes "AppImage built automatically from main."
+          gh release upload latest dist/PokopiaEditor-x86_64.AppImage --clobber

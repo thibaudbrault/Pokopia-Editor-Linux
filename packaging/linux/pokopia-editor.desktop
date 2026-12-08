@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pokopia Editor
+Comment=Save editor for Pokopia
+Exec=PokopiaEditor
+Icon=pokopia-editor
+Categories=Utility;Game;
+Terminal=false
