@@ -1,15 +1,13 @@
 # PyInstaller folder build used by build-appimage.sh (paths are relative to this file).
 import os
 ROOT = os.path.abspath(os.path.join(SPECPATH, '..', '..'))
+from PyInstaller.utils.hooks import collect_submodules
 a = Analysis(
     [os.path.join(ROOT, 'pokopia_gui.py')],
     pathex=[ROOT],
     datas=[(os.path.join(ROOT, 'data'), 'data'), (os.path.join(ROOT, 'mods'), 'mods'),
            (os.path.join(ROOT, 'LICENSE'), '.')],
-    hiddenimports=[
-        'gui.pages.overview', 'gui.pages.bag', 'gui.pages.residents', 'gui.pages.moves',
-        'gui.pages.wardrobe', 'gui.pages.collection', 'gui.pages.map', 'gui.pages.photos', 'gui.pages.backups', 'gui.pages.advanced', 'gui.pages.mods', 'gui.pages.quests', 'gui.pages.welcome',
-    ],
+    hiddenimports=collect_submodules('gui'),
     excludes=['tkinter', 'unittest', 'pydoc', 'test'],
 )
 pyz = PYZ(a.pure)
