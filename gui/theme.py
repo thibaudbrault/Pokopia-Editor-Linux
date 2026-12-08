@@ -70,12 +70,27 @@ def font(size=10, weight=QFont.Normal, display=False):
     return f
 
 
+_FALLBACK_ICON_FONT = None
+
+
+def _load_fallback_icon_font():
+    """Bundled icon font (Material Symbols on Segoe code points) for systems without Segoe Fluent Icons."""
+    global _FALLBACK_ICON_FONT
+    if _FALLBACK_ICON_FONT is None:
+        import os, sys
+        here = getattr(sys, '_MEIPASS', None) or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        fid = QFontDatabase.addApplicationFont(os.path.join(here, 'data', 'fonts', 'PokopiaIcons.ttf'))
+        fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+        _FALLBACK_ICON_FONT = fams[0] if fams else ''
+    return _FALLBACK_ICON_FONT or None
+
+
 def available_icon_font():
     fams = set(QFontDatabase.families())
     for f in (ICON_FONT, 'Segoe MDL2 Assets'):
         if f in fams:
             return f
-    return None
+    return _load_fallback_icon_font()
 
 
 _icon_cache = {}
@@ -94,7 +109,7 @@ def glyph_pixmap(glyph, size, color, dpr=None):
             p = QPainter(pm)
             p.setRenderHint(QPainter.TextAntialiasing)
             f = QFont(fam)
-            f.setPixelSize(round(size * 0.82))
+            f.setPixelSize(round(size * (0.82 if fam != _FALLBACK_ICON_FONT else 0.98)))  # Material glyphs carry more padding
             p.setFont(f)
             p.setPen(QColor(color))
             p.drawText(QRectF(0, 0, size, size), Qt.AlignCenter, glyph)
