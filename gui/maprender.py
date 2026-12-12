@@ -115,6 +115,37 @@ class Look:
         self._tex[bid] = tex
         return tex
 
+    def paint_stats(self, bid):
+        """(mean linear brightness, contrast) of a block's side texture in the 3D view (pokopia_island.paint_blend)."""
+        key = ('stats', bid & pi.ID_MASK)
+        v = self._shaded.get(key)
+        if v is None:
+            from gui import mesh3d as m3
+            v = m3.paint_stats(m3.block_faces(bid)[1].convert('RGBA').tobytes())
+            self._shaded[key] = v
+        return v
+
+    def paint_rgb(self, bid, paint):
+        """Colour of block bid painted with colour paint (1-18), as the game shows it, or None."""
+        return pi.block_paint_rgb(paint, *self.paint_stats(bid))
+
+    def painted(self, bid, paint, size=TEX):
+        """A block's top texture in paint colour `paint` (1-18): the game's shade for the block, lighter and darker
+        where the block's own texture is (like the 3D view)."""
+        key = (bid & pi.ID_MASK, paint, size)
+        t = self._shaded.get(key)
+        if t is None:
+            base = self.texture(bid, size)
+            sw = self.paint_rgb(bid, paint)
+            if base is None or sw is None:
+                return base
+            g = base.convert('L')
+            mean = max(1.0, sum(g.resize((1, 1), Image.BOX).tobytes()))
+            t = Image.merge('RGB', [g.point(lambda v, c=c: min(255, int(c * max(0.35, min(1.6, v / mean)))))
+                                    for c in sw])
+            self._shaded[key] = t
+        return t
+
     def color(self, bid, from_tex=True):
         """Average top colour of a block."""
         bid &= pi.ID_MASK
@@ -254,6 +285,25 @@ def _liquid_colour(depth, top_ids_img, near):
     return sea
 
 
+def painted_columns(isl, x0, z0, x1, z1, ids=None):
+    """{pixel index in the region (row by row): paint colour} of the columns whose top block is painted."""
+    W = isl.width
+    w = x1 - x0
+    if ids is None:
+        ids = _region_ids(isl.floor_id, W, x0, z0, x1, z1)
+    out = {}
+    takes, fh, get = pi.takes_paint, isl.floor_h, isl.get_cell
+    for i, b in enumerate(ids):
+        if b and takes(b):
+            px_, pz = x0 + i % w, z0 + i // w
+            h = fh[pz * W + px_]
+            if h != 255:
+                n = pi.cell_paint(get(px_ + isl.x0, h, pz + isl.z0))
+                if n:
+                    out[i] = n
+    return out
+
+
 def render_region(isl, x0, z0, x1, z1):
     """RGBA image of a region at one pixel per block (transparent where there is no island)."""
     L = look()
@@ -261,7 +311,15 @@ def render_region(isl, x0, z0, x1, z1):
     w, h = x1 - x0, z1 - z0
     lay = shade_layers(isl, x0, z0, x1, z1)
     table = L.table()
-    ground = Image.frombytes('RGB', (w, h), b''.join(map(table.__getitem__, _region_ids(isl.floor_id, W, x0, z0, x1, z1))))
+    ids = _region_ids(isl.floor_id, W, x0, z0, x1, z1)
+    ground = Image.frombytes('RGB', (w, h), b''.join(map(table.__getitem__, ids)))
+    # painted building blocks show their paint
+    gp = None
+    for i, n in painted_columns(isl, x0, z0, x1, z1, ids).items():
+        c = L.paint_rgb(ids[i], n)
+        if c:
+            gp = gp or ground.load()
+            gp[i % w, i // w] = c
     # terrace shading
     ground = Image.composite(Image.new('RGB', (w, h), (12, 16, 22)), ground, lay['dark'])
     ground = Image.composite(Image.new('RGB', (w, h), (255, 252, 236)), ground, lay['light'])
@@ -330,10 +388,12 @@ def paint_rgb(n):
 
 
 def object_rgb(o):
-    """Colour an object is drawn in: its paint when it has one (dyeable items only: kit roofs carry the same bits
-    for something else), else the average of its icon."""
-    if o.extra & 0xFF and pi.dyeable(o.item):
-        c = paint_rgb(o.extra & 0xFF)
+    """Colour an object is drawn in: its paint when it has one, else the average of its icon. Building parts the
+    item table does not call dyeable take paint too (in game 2026-12-10: a red iron beam is red); kit roofs carry a
+    part 2 above 18 (0x180c), which no paint has, so those keep their own colour."""
+    p, p2, p3 = pi.unpack_paint(o.extra)
+    if p and (pi.dyeable(o.item) or (p2 <= 18 and p3 <= 18)):
+        c = paint_rgb(p)
         if c:
             return c
     return look().item_color(o.item) if o.item else (150, 146, 140)
@@ -367,13 +427,16 @@ def render_tile(isl, tx, tz, tex=TEX):
     lay = shade_layers(isl, x0, z0, x1, z1)
     img = Image.new('RGB', (TILE, TILE))
     fid = isl.floor_id
+    paint = painted_columns(isl, x0, z0, x1, z1)
+    rw = x1 - x0
     for z in range(z0, z1):
         row = z * W
         for x in range(x0, x1):
             p = row + x
             if isl.top_h[p] == 255:
                 continue
-            t = L.texture(fid[p], TEX)
+            n = paint.get((z - z0) * rw + (x - x0))
+            t = L.painted(fid[p], n, TEX) if n else L.texture(fid[p], TEX)
             if t is not None:
                 img.paste(t, ((x - x0) * TEX, (z - z0) * TEX))
     big = lambda im: im.resize((im.width * TEX, im.height * TEX), Image.NEAREST).crop((0, 0, TILE, TILE))

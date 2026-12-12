@@ -56,6 +56,16 @@ def _lin(c):
     return tuple((v / 255.0) ** 2.2 for v in c)
 
 
+def _paint_base(bid, faces):
+    """(1 for a block that takes paint else 0, paint blend 0-200): the blend picks the game's shade for the block from
+    its side texture (pokopia_island.paint_blend: dark, mid or light block). Building blocks (walls, floors,
+    pillars) keep a paint colour 1-18 in cell bits 11-15."""
+    if not faces or not pi.takes_paint(bid):
+        return 0, 0
+    lum, contrast = m3.paint_stats(faces[1])
+    return 255, round(pi.paint_blend(lum, contrast) * 100)
+
+
 _SHADER_CACHE = {}
 
 
@@ -541,7 +551,7 @@ class View3D(QRhiWidget):
             self._slots[b] = slot
             if slot:
                 self._new_tex.append((slot, faces))
-            self._lut_set(b, slot)
+            self._lut_set(b, slot, *_paint_base(b, faces))
         for m in batch:
             if m.version >= self._cver.get(m.ci, 0):
                 self.meshes[m.ci] = m
@@ -562,12 +572,19 @@ class View3D(QRhiWidget):
                 o1, o2 = (2048 + bid) * 4, (4096 + bid) * 4
                 lut[o1:o1 + 4] = bytes(sh) + b'\xff'
                 lut[o2:o2 + 4] = bytes(dp) + b'\xff'
+        # row 3: the game's shades of each paint colour (sRGB) for painted blocks: column 3 at n, column 4 at 32 + n
+        for n in pi.PAINT_MID:
+            for x, v in ((n, pi.PAINT_MID[n]), (32 + n, pi.PAINT_DEEP[n])):
+                o = (3 * 2048 + x) * 4
+                lut[o:o + 4] = bytes(pi._rgb(v)) + b'\xff'
         self._lut_dirty = True
 
-    def _lut_set(self, bid, slot):
+    def _lut_set(self, bid, slot, paint_base=0, blend=0):
+        """Row 0: the block's texture layer; in blue its paint blend (0 dark .. 100 mid .. 200 light block), in alpha
+        255 when it takes paint (0: it does not)."""
         o = bid * 4
         layer = slot * 3
-        self._lut[o:o + 4] = bytes((layer & 255, layer >> 8, 1, 0))
+        self._lut[o:o + 4] = bytes((layer & 255, layer >> 8, blend, paint_base))
         self._lut_dirty = True
 
     # ------------------------------------------------------------------ camera helpers

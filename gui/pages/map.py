@@ -19,7 +19,7 @@ from collections import Counter, OrderedDict
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve, Signal, QPoint
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap,
                            QPolygonF, QCursor)
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsItem, QGraphicsScene,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsItem, QGraphicsScene,
                                QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QListView, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
                                QSpinBox,
@@ -54,6 +54,7 @@ VIEW_MODES = [('all', 'All heights', 'Show everything (L: one layer)'),
               ('below', 'Look inside', 'Hide everything above the height on the right'),
               ('layer', 'One layer', 'One height at a time; painting puts blocks there (L)')]
 ROT_NAMES = ['0°', '90°', '180°', '270°']
+PLACE_AS = {649: 1158, 1651: 2971, 2645: 1352}     # item -> the variation the game itself places, when it is not the first
 ZONE_GLYPH = {'island': 'map', 'center': 'home', 'dream': 'star', 'plot': 'pin'}
 
 
@@ -1686,6 +1687,9 @@ class MapPage(Page):
         self.drag = None
         self.place_var, self.place_dir = None, 0
         self.paint_block = 3
+        # paint colour of the blocks the paint tool puts (0 = their own colour), and Repaint only: keep the blocks,
+        # change their colour
+        self.block_color, self.repaint = 0, False
         # 3D: what the paint tool does there ('put' blocks on the face clicked, 'erase' the block clicked, 'paint'
         # the ground like the 2D map), the layer the brush works on, the block under the pointer, the last hit
         self.op3d, self.brush_y, self.hover_cell, self.last_hit, self._p3d = 'put', None, None, None, False
@@ -2136,6 +2140,24 @@ class MapPage(Page):
                 items.append(('habitat', h.name, ((x0 + x1) / 2, y1 + 1.5, (z0 + z1) / 2), None))
         self.view3d.set_labels(items)
 
+    def keyPressEvent(self, e):
+        """Keys the focused control left unused (the brush slider, a shape button, a chip, the tool panel) still
+        reach the map: tool letters, Esc, [ ] and the rest work after clicking a tool option. Text fields and
+        lists use their own keys first. Focus then goes back to the map, so the next keys (W A S D in 3D, arrows)
+        work there too."""
+        if self.view_data:
+            target = self.view3d if self.mode3d and self.view3d else self.view
+            if self.mode3d and target and e.key() in (Qt.Key_W, Qt.Key_A, Qt.Key_S, Qt.Key_D, Qt.Key_Q, Qt.Key_E) \
+                    and not e.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
+                target.setFocus()                    # the key's release goes there too: the camera stops
+                QApplication.sendEvent(target, e)
+                return
+            if (self.key3d if self.mode3d and self.view3d else self.key)(e):
+                if target and target.isVisible():
+                    target.setFocus()
+                return
+        super().keyPressEvent(e)
+
     def key3d(self, e):
         """Keys pressed in the 3D view that it does not use itself (W A S D Q E move the camera there)."""
         k = e.key()
@@ -2301,10 +2323,15 @@ class MapPage(Page):
         """Brush, box or bucket fill of the paint and height tools in 3D. Returns the tag."""
         tag = None
         tool = self.tool
-        layer = tool == 'paint' and self.op3d != 'paint'
+        repaint = self.repainting()
+        layer = tool == 'paint' and (self.op3d != 'paint' or repaint)
         erase = self.erasing()
         y = d['y'] if d and d.get('y') is not None else self.brush_y
         c = (bad if erase else acc) if tool == 'paint' else gold if self.height_mode == 'flatten' else sky
+        if repaint:
+            from gui.maprender import paint_rgb
+            col = d.get('color') if d else self.block_color
+            c = paint_rgb(col) or acc
         sh = self.shape()
         cells = None
         if kind == 'rect':
@@ -2329,7 +2356,7 @@ class MapPage(Page):
                     keep = []
                     big = not fp['complete']
                     self._cell_boxes(isl, fp['cells'][:4000 if big else 30000], layer, y, erase, bad if big else c,
-                                     lambda *a: keep.append(a), many=len(fp['cells']) > 400)
+                                     lambda *a: keep.append(a), many=len(fp['cells']) > 400, only=repaint)
                     fp['boxes3d'] = keep
                 for a in fp['boxes3d']:
                     add(*a)
@@ -2341,9 +2368,14 @@ class MapPage(Page):
         else:
             cells = self.brush_cells(*b)
         if cells:
-            self._cell_boxes(isl, cells, layer, y, erase, c, add)
+            self._cell_boxes(isl, cells, layer, y, erase, c, add, only=repaint)
         if kind is None and tag is None:
-            if tool == 'height':
+            if repaint and layer and y is not None:
+                st = isl.layer_state(b[0], y, b[1])
+                n = self.block_color
+                tag = (f'Repaint {pi.block_name(st[1])}: {pi.PAINT_COLORS[n][0] if n in pi.PAINT_COLORS else "own colour"}'
+                       if st and st[0] == 'block' and pi.takes_paint(st[1]) else 'Nothing to repaint here', '#ffffff')
+            elif tool == 'height':
                 col = isl.column(*b)
                 if col:
                     tag = (_height_label_text(self, col), T.P['gold'] if self.height_mode == 'flatten' else '#ffffff')
@@ -2355,18 +2387,23 @@ class MapPage(Page):
                 elif y > isl.cut or not 1 <= y <= 127:
                     tag = ('Too high', T.P['danger'])
                 else:
-                    tag = (f'{pi.block_name(self.paint_block)} at Y {y}', '#ffffff')
+                    tag = (f'{self.block_label()} at Y {y}', '#ffffff')
         return tag
 
     @staticmethod
-    def _cell_boxes(isl, cells, layer, y, erase, c, add, many=False):
-        """Boxes for brush cells: cubes at the layer (put, remove: only where something is), else a plate on the
-        ground of each column. With many, faint edges (a big fill would be a grid of lines)."""
+    def _cell_boxes(isl, cells, layer, y, erase, c, add, many=False, only=False):
+        """Boxes for brush cells: cubes at the layer (put, remove: only where something is; only: only where a block
+        is), else a plate on the ground of each column. With many, faint edges (a big fill would be a grid of
+        lines)."""
         edge = 70 if many else 245
         if layer and y is not None:
             get, cls = isl.get_cell, isl.cls_table
             for x, z in cells:
-                if erase:
+                if only:
+                    cell = get(x, y, z)
+                    if cell is None or cls[cell & pi.ID_MASK] != pi.C_SOLID:
+                        continue
+                elif erase:
                     cell = get(x, y, z)
                     if cell is None or cls[cell & pi.ID_MASK] not in (pi.C_SOLID, pi.C_LIQUID):
                         continue
@@ -2548,6 +2585,17 @@ class MapPage(Page):
         self.block_grid = IconGrid(36)
         self.block_grid.currentItemChanged.connect(self.block_chosen)
         v.addWidget(self.block_grid)
+        # paint colour for the blocks put, and Repaint only
+        v.addWidget(W.label('Colour', 'small'))
+        self.block_paint_picker = PaintPicker()
+        self.block_paint_picker.setToolTip('Paint colour of the blocks you put (walls, floors, pillars)')
+        self.block_paint_picker.changed.connect(self.set_block_color)
+        v.addWidget(self.block_paint_picker)
+        self.repaint_check = QCheckBox('Repaint only')
+        self.repaint_check.setToolTip('Keep the blocks, change their colour to the one above · '
+                                      'right-click: back to their own colour')
+        self.repaint_check.toggled.connect(self.set_repaint)
+        v.addWidget(self.repaint_check)
         # 3D only: build on faces, dig, or paint the ground
         self.op3d_seg = QWidget()
         og = QHBoxLayout(self.op3d_seg)
@@ -2823,6 +2871,8 @@ class MapPage(Page):
             have = {h.type for h in self.view_data.isl.habitats}
         for key, r in sorted(self.recipes.items(), key=lambda kv: kv[1]['name'].lower()):
             needs = self.recipe_needs(r)
+            if not self.knows('habitat', r.get('type')):
+                continue
             if q and q not in r['name'].lower() and not any(q in n.lower() for n in needs):
                 continue
             item = next((p['item'] for p in r['parts'] if p['kind'] == 'item'), 0)
@@ -2975,7 +3025,7 @@ class MapPage(Page):
         sel = None
         for item, var, (w, h, d) in items:
             name = ps.item_name(item)
-            if q and q not in name.lower():
+            if q and q not in name.lower() or not self.knows('variation', var):
                 continue
             it = QListWidgetItem(QIcon(self.app.assets.item(item, 40)), '')
             it.setData(Qt.UserRole, (item, var))
@@ -2988,11 +3038,19 @@ class MapPage(Page):
         self.place_grid.blockSignals(False)
         self._place_filled = True
 
+    def knows(self, kind, i):
+        """False for something game 3.0.0 added when the open save is older."""
+        return not self.app.save or self.app.save.common.knows(kind, i)
+
     def placeable(self):
         if not hasattr(self, '_placeable'):
             seen, out = set(), []
             px.map_part(0)
-            for var, (base, item, w, h, d, _) in sorted(px._MAP_PARTS.items()):
+            newer = ps.NEW_IN_300.get('variation', ())
+            # an item's first variation, but one the older game knows before the ones 3.0.0 added
+            for var, (base, item, w, h, d, *_) in sorted(px._MAP_PARTS.items(), key=lambda v: (v[0] in newer, v[0])):
+                if PLACE_AS.get(item, var) != var:
+                    continue
                 if item and item not in seen and ps.item_name(item) and not ps.item_name(item).startswith('Item '):
                     seen.add(item)
                     out.append((item, var, (max(1, w), max(1, h), max(1, d))))
@@ -3018,7 +3076,7 @@ class MapPage(Page):
         rows = sorted(pi.paintable_blocks(), key=lambda t: (t[2], ps.item_name(t[1]).lower()))
         for bid, item, kind in rows:
             name = ps.item_name(item)
-            if q and q not in name.lower():
+            if q and q not in name.lower() or not self.knows('item', item):
                 continue
             it = QListWidgetItem(QIcon(self.app.assets.item(item, 36)), '')
             it.setData(Qt.UserRole, bid)
@@ -3035,7 +3093,43 @@ class MapPage(Page):
     def block_chosen(self, it, _=None):
         if it:
             self.paint_block = it.data(Qt.UserRole)
-        self.block_info.setText(f'Block: {pi.block_name(self.paint_block)}')
+        self.update_block_info()
+
+    def block_label(self, color=None):
+        """The block the paint tool puts, with its colour: 'plaster wall, rose'."""
+        n = self.block_color if color is None else color
+        name = pi.block_name(self.paint_block)
+        return f'{name}, {pi.PAINT_COLORS[n][0]}' if n in pi.PAINT_COLORS and pi.takes_paint(self.paint_block) else name
+
+    def update_block_info(self):
+        if self.repaint:
+            n = self.block_color
+            self.block_info.setText(f'Repaint to: {pi.PAINT_COLORS[n][0] if n in pi.PAINT_COLORS else "own colour"}')
+        else:
+            self.block_info.setText(f'Block: {self.block_label()}')
+
+    def set_block_color(self, n):
+        self.block_color = n if n in pi.PAINT_COLORS else 0
+        self.block_paint_picker.set_value(self.block_color)
+        self.update_block_info()
+        getattr(self, 'overlay', None) and self.overlay.update()
+        if self.mode3d and self.view3d:
+            self.view3d.rehover()
+
+    def set_repaint(self, on):
+        self.repaint = bool(on)
+        if self.repaint_check.isChecked() != self.repaint:
+            self.repaint_check.setChecked(self.repaint)
+        self.fill_preview = None
+        self.update_block_info()
+        self.update_tool_panels()
+        self.update_hint()
+        getattr(self, 'overlay', None) and self.overlay.update()
+        if self.mode3d and self.view3d:
+            self.view3d.rehover()
+
+    def repainting(self):
+        return self.tool == 'paint' and self.repaint
 
     def set_brush(self, n):
         self.brush = n
@@ -3117,7 +3211,8 @@ class MapPage(Page):
     def erasing(self):
         """True while painting removes blocks (one-layer view: the Remove chip, or a right-button stroke; 3D: Remove
         blocks, or a right click)."""
-        if self.tool != 'paint' or (self.view_mode != 'layer' if not self.mode3d else self.op3d == 'paint'):
+        if self.tool != 'paint' or self.repaint or \
+                (self.view_mode != 'layer' if not self.mode3d else self.op3d == 'paint'):
             return False
         d = self.drag
         if d and d.get('kind') in ('brush', 'rect'):
@@ -3129,11 +3224,21 @@ class MapPage(Page):
         ps_ = self.brush_shapes['paint']
         in3d = self.mode3d
         self.brush_row.setVisible(ps_ == 'square')
-        self.fill_check.setVisible(ps_ == 'fill' and (self.op3d == 'paint' if in3d else self.view_mode != 'layer'))
-        self.layer_seg.setVisible(self.view_mode == 'layer' and not in3d)
-        self.op3d_seg.setVisible(in3d)
+        rp = self.repaint
+        self.fill_check.setVisible(ps_ == 'fill' and not (rp and in3d) and
+                                   (self.op3d == 'paint' if in3d else self.view_mode != 'layer'))
+        self.layer_seg.setVisible(self.view_mode == 'layer' and not in3d and not rp)
+        self.op3d_seg.setVisible(in3d and not rp)
+        self.block_grid.setEnabled(not rp)          # Repaint keeps the blocks: the list does not matter then
+        self.block_search.setEnabled(not rp)
         self.hbrush_row.setVisible(self.brush_shapes['height'] == 'square')
-        if in3d and self.op3d != 'paint':
+        if rp:
+            where = 'the block you click' if in3d else f'blocks at Y {self.view_y}' if self.view_mode == 'layer' \
+                else 'the ground'
+            hint = {'fill': [f'Click: repaint the connected patch ({where})', 'Right-click: back to own colour'],
+                    'box': [f'Drag: repaint a box ({where})', 'Right-drag: back to own colour']}.get(
+                ps_, [f'Click or drag: repaint {where}', 'Right-click: back to own colour'])
+        elif in3d and self.op3d != 'paint':
             put = self.op3d == 'put'
             other = 'Right-click: remove' if put else 'Right-click: put one'
             hint = {'fill': ['Click: fill the patch at that height', other],
@@ -3151,7 +3256,9 @@ class MapPage(Page):
                 ps_, ['Click or drag: repaint the ground', 'Shift-click: a straight line'])
         hint = W.bullet_text(hint)
         self.block_hint.setText(hint)
-        if self.tool == 'paint':
+        if self.tool == 'paint' and rp:
+            self.tool_card.title_lbl.setText('Repaint blocks')
+        elif self.tool == 'paint':
             if in3d:
                 self.tool_card.title_lbl.setText({'put': 'Build blocks', 'erase': 'Remove blocks',
                                                   'paint': 'Paint ground'}[self.op3d])
@@ -3190,7 +3297,7 @@ class MapPage(Page):
             if not self._blocks_filled:
                 self.fill_block_grid()
             self.tool_stack.setCurrentWidget(self.block_panel)
-            self.block_info.setText(f'Block: {pi.block_name(self.paint_block)}')
+            self.update_block_info()
         self.update_tool_panels()
         self.set_cursor()
         self.stamp_ghost = None
@@ -3233,7 +3340,10 @@ class MapPage(Page):
         size = '' if sh in ('box', 'fill') else '  ·  [ ]: brush size'
         if self.mode3d:
             return self.update_hint3d(sh, size)
-        if self.tool == 'paint' and self.view_mode == 'layer':
+        if self.tool == 'paint' and self.repaint:
+            paint = {'fill': 'Click: repaint the patch', 'box': 'Drag: repaint a box'}.get(
+                sh, 'Click or drag: repaint  ·  Shift-click: line') + '  ·  Right-click: own colour' + size
+        elif self.tool == 'paint' and self.view_mode == 'layer':
             y = self.view_y
             paint = {'fill': f'Click: fill at Y {y}  ·  Right-click: empty',
                      'box': f'Drag: a box at Y {y}  ·  Right-drag: empty'}.get(
@@ -3263,7 +3373,10 @@ class MapPage(Page):
 
     def update_hint3d(self, sh, size):
         turn = '  ·  Right + left drag: turn'
-        if self.tool == 'paint':
+        if self.tool == 'paint' and self.repaint:
+            paint = {'fill': 'Click: repaint the patch', 'box': 'Drag: repaint a box'}.get(
+                sh, 'Click a block: repaint it  ·  Shift-click: line') + '  ·  Right-click: own colour' + size
+        elif self.tool == 'paint':
             op = self.op3d
             if op == 'paint':
                 paint = {'fill': 'Click: fill the patch', 'box': 'Drag: paint a box'}.get(
@@ -3364,6 +3477,7 @@ class MapPage(Page):
 
     # ---------- islands ----------
     def save_changed(self):
+        self._place_filled = self._blocks_filled = False     # what can be placed depends on the save's game version
         self.view_data, self.area = None, None
         self.selection, self.sel_habitat, self.sel_box = [], None, None
         self.view_mode = 'all'
@@ -3512,6 +3626,9 @@ class MapPage(Page):
                 self.view3d.set_island(v.isl, v.isl.zones[0])
                 self.view3d.set_cut(v.isl.cut)
                 self.labels3d()
+            if v.isl.last_dirty or v.objects_seen != v.isl.objects_version:
+                # undo / redo changed this island while another one was on screen
+                self.after_edit()
         QTimer.singleShot(400, self.maybe_hint3d)
 
     def prepare_view(self, v):
@@ -3898,12 +4015,12 @@ class MapPage(Page):
         self.paint_box.setVisible(bool(dye))
         if not dye:
             return
-        n = max(pi.paint_parts(o.item) or 3 for o in dye)        # not known: offer all three
-        if self.paint_part >= n:
-            self.paint_part = 0
-            self.paint_parts.button(0).setChecked(True)
+        # only the first colour: on placed objects the next fields of the extra word are not paint colours (in game
+        # 2026-12-10: a chair's "part 2 = 3" showed light grey, not blue), so Part 2 / Part 3 are hidden
+        self.paint_part = 0
+        self.paint_parts.button(0).setChecked(True)
         for k in range(3):
-            self.paint_parts.button(k).setVisible(n > 1 and k < n)
+            self.paint_parts.button(k).setVisible(False)
         part = self.paint_part
         vals = {o.paint[part] for o in dye}
         cur = next(iter(vals)) if len(vals) == 1 else 0
@@ -3920,7 +4037,6 @@ class MapPage(Page):
             notes.append(f'Has {pi.paint_label(cur)}; pick a colour to replace it.')
         if len(dye) < len(sel):
             notes.append(f'Applies to {len(dye)} of {len(sel)}: the others cannot be dyed.')
-        notes.append('Not tested in game yet.')
         self.paint_note.setText(' '.join(notes))
 
     def set_paint_part(self, k):
@@ -4185,11 +4301,16 @@ class MapPage(Page):
                 self.place_info.setText(f'{o.name}  ·  turned {ROT_NAMES[o.dir]}')
                 return True
             col = isl.column(wx, wz)
-            # in 3D the block clicked (a wall too), on the 2D map the ground of the column
+            # in 3D the block clicked (a wall too), on the 2D map the ground of the column; its paint comes along
             bid = hit.bid if in3d else col[3] if col else None
             if bid is not None and pi.block_kind(bid) in (pi.K_TERRAIN, pi.K_BUILD):
-                self.paint_block = bid
+                cy = hit.y if in3d else col[2]
+                cell = isl.get_cell(hit.x if in3d else wx, cy, hit.z if in3d else wz) if cy is not None else None
+                self.paint_block = bid & pi.ID_MASK
                 self._blocks_filled = False
+                if self.repaint:
+                    self.set_repaint(False)          # a picked block is one to build with
+                self.set_block_color(pi.cell_paint(cell))
                 self.set_tool('paint')
                 return True
             return True
@@ -4230,10 +4351,16 @@ class MapPage(Page):
             if btn not in (Qt.LeftButton, Qt.RightButton):
                 return False
             # blocks at one height (2D: the one-layer view; 3D: Put / Remove blocks), or the ground of each column
-            layer = self.tool == 'paint' and (self.op3d != 'paint' if in3d else self.view_mode == 'layer')
-            if self.tool == 'paint' and btn != Qt.LeftButton and not layer:
+            repaint = self.repainting()
+            layer = self.tool == 'paint' and (in3d or self.view_mode == 'layer' if repaint else
+                                              self.op3d != 'paint' if in3d else self.view_mode == 'layer')
+            if self.tool == 'paint' and btn != Qt.LeftButton and not layer and not repaint:
                 return False
-            if self.tool == 'paint':
+            color = self.block_color if btn == Qt.LeftButton else 0
+            if repaint:
+                # Repaint only: the colour picked (left) or the block's own colour back (right), nothing else changes
+                mode = 'recolor'
+            elif self.tool == 'paint':
                 chip = self.op3d == 'erase' if in3d else self.layer_erase_mode()
                 mode = ('erase' if (btn == Qt.RightButton) != chip else 'put') if layer else 'paint'
             else:
@@ -4249,7 +4376,11 @@ class MapPage(Page):
             # 3D: a new block goes in front of the face clicked, a removal takes the block clicked; the rest of the
             # stroke keeps to that height (y), along a flat plane at its bottom (put) or its top (remove)
             y = plane = None
-            if in3d and layer:
+            if in3d and layer and mode == 'recolor':
+                if hit.y is None:
+                    return True
+                y, plane = hit.y, hit.y + 1          # the block clicked, a wall too
+            elif in3d and layer:
                 if mode == 'put':
                     wx, y, wz = hit.target()
                     if not 1 <= y <= 127:
@@ -4263,11 +4394,11 @@ class MapPage(Page):
                     y, plane = hit.y, hit.y + 1
             sh = self.shape()
             if sh == 'fill' and self.tool == 'paint':
-                self.fill_here(wx, wz, mode, y)
+                self.fill_here(wx, wz, mode, y, color)
                 return True
             if sh == 'box':
                 self.drag = dict(kind='rect', mode=mode, a=(wx, wz), b=(wx, wz), erase=mode == 'erase', y=y,
-                                 plane=plane)
+                                 plane=plane, color=color)
                 self.overlay.update()
                 return True
             line = mods & Qt.ShiftModifier and self.last_brush and self.last_brush[0] == self.area
@@ -4275,7 +4406,7 @@ class MapPage(Page):
                 # 3D: a Shift-click line stays at the height of the point it starts from, so a row stays level
                 y = self.last_brush[2]
                 plane = y if mode == 'put' else y + 1
-            self.drag = dict(kind='brush', mode=mode, done=set(), count=0, y=y, plane=plane)
+            self.drag = dict(kind='brush', mode=mode, done=set(), count=0, y=y, plane=plane, color=color)
             if line:
                 for cx, cz in self.line_cells(self.last_brush[1], (wx, wz)):
                     self.brush_apply(cx, cz)
@@ -4321,7 +4452,9 @@ class MapPage(Page):
         if self.tool in ('paint', 'height'):
             # the height the brush works at: a stroke's own, or in 3D the cell a click would put or remove
             by = d.get('y') if d else None
-            if hit.y is not None and not d and self.tool == 'paint' and self.op3d != 'paint':
+            if hit.y is not None and not d and self.repainting():
+                by = hit.y
+            elif hit.y is not None and not d and self.tool == 'paint' and self.op3d != 'paint':
                 if self.op3d == 'put':
                     wx, by, wz = hit.target()
                 else:
@@ -4404,7 +4537,7 @@ class MapPage(Page):
             if len(cells) > pi.FILL_LIMIT:
                 self.overlay.update()
                 return self.app.toast(f'That box is too big (over {pi.FILL_LIMIT:,} blocks).', 'err')
-            self.drag = dict(kind='brush', mode=d['mode'], done=set(), count=0, y=d.get('y'))
+            self.drag = dict(kind='brush', mode=d['mode'], done=set(), count=0, y=d.get('y'), color=d.get('color', 0))
             self.set_busy(True)
             try:
                 self.apply_cells(cells)
@@ -4412,7 +4545,7 @@ class MapPage(Page):
                 self.set_busy(False)
             dd, self.drag = self.drag, None
             if dd and dd['count']:
-                self.commit(self.stroke_label(dd['mode'], dd['count'], dd.get('y')))
+                self.commit(self.stroke_label(dd['mode'], dd['count'], dd.get('y'), dd.get('color')))
             self.overlay.update()
         elif d['kind'] == 'move':
             if d['moved'] and (d['dx'] or d['dz']):
@@ -4429,7 +4562,7 @@ class MapPage(Page):
                 self.commit(f'Placed {d["count"]} × {name}' if d['count'] > 1 else f'Placed {name}')
         elif d['kind'] == 'brush':
             if d['count']:
-                self.commit(self.stroke_label(d['mode'], d['count'], d.get('y')))
+                self.commit(self.stroke_label(d['mode'], d['count'], d.get('y'), d.get('color')))
 
     def key(self, e):
         k = e.key()
@@ -4570,8 +4703,7 @@ class MapPage(Page):
         if not v:
             return
         isl = v.isl
-        cols = isl.refresh() | getattr(isl, 'last_dirty', set())
-        isl.last_dirty = set()
+        cols = isl.take_dirty()
         self.cols_changed(cols, v.objects_seen != isl.objects_version)
         if self.mode3d and self.view3d:
             QTimer.singleShot(0, self.view3d.rehover)       # what is under the pointer may have changed
@@ -4652,14 +4784,18 @@ class MapPage(Page):
         isl = self.isl()
         d['done'].update(cells)
         m = d['mode']
+        color = d.get('color', 0)
         y = d.get('y')              # the stroke's height (3D), else the one-layer view's
+        top = y is None and (self.mode3d or self.view_mode != 'layer')
         if y is None:
             y = self.view_y
         try:
             if m == 'paint':
-                n = isl.paint(cells, self.paint_block)
+                n = isl.paint(cells, self.paint_block, color)
+            elif m == 'recolor':
+                n = isl.recolor(cells, color, None if top else y)
             elif m == 'put':
-                n = isl.put_blocks(cells, y, self.paint_block)
+                n = isl.put_blocks(cells, y, self.paint_block, color)
             elif m == 'erase':
                 n = isl.remove_blocks(cells, y)
             elif m == 'raise':
@@ -4673,15 +4809,18 @@ class MapPage(Page):
             return self.fail(ex)
         d['count'] += n
         if n:
-            cols = isl.refresh()
+            cols = isl.take_dirty()
             if cols:
                 self.cols_changed(cols)
                 self.terrain.update()
 
-    def stroke_label(self, mode, n, y=None):
-        bn = pi.block_name(self.paint_block)
+    def stroke_label(self, mode, n, y=None, color=None):
+        bn = self.block_label(color or 0)
         s = 's' if n != 1 else ''
         y = self.view_y if y is None else y
+        if mode == 'recolor':
+            return f'Repainted {n:,} block{s} ' + (pi.PAINT_COLORS[color][0] if color in pi.PAINT_COLORS
+                                                   else 'back to their own colour')
         return {'paint': f'Painted {n:,} block{s} of {bn}',
                 'put': f'Put {n:,} block{s} of {bn} at Y {y}',
                 'erase': f'Removed {n:,} block{s} at Y {y}',
@@ -4697,7 +4836,7 @@ class MapPage(Page):
         """Height a bucket fill works at: the one-layer view's (2D), the cell a click would put or remove (3D), or
         None for the ground of each column."""
         if self.mode3d:
-            return self.brush_y if self.tool == 'paint' and self.op3d != 'paint' else None
+            return self.brush_y if self.tool == 'paint' and (self.op3d != 'paint' or self.repaint) else None
         return self.view_y if self.view_mode == 'layer' else None
 
     def fill_area(self, wx, wz, ly=False):
@@ -4735,8 +4874,9 @@ class MapPage(Page):
                                  origin=(x0, z0))
         self.overlay.update()
 
-    def fill_here(self, wx, wz, mode, y=None):
-        """Bucket fill from (wx, wz): at height y (3D), else as fill_layer_y says."""
+    def fill_here(self, wx, wz, mode, y=None, color=0):
+        """Bucket fill from (wx, wz): at height y (3D), else as fill_layer_y says; color: paint of the blocks put
+        (or the colour Repaint gives)."""
         ly = y if y is not None else self.fill_layer_y()
         cells, complete = self.fill_area(wx, wz, ly)
         if not cells:
@@ -4744,7 +4884,7 @@ class MapPage(Page):
         if not complete:
             lim = pi.LAYER_FILL_LIMIT if ly is not None else pi.FILL_LIMIT
             return self.app.toast(f'Too big to fill (over {lim:,} blocks). Close it in, or use the box.', 'err')
-        self.drag = dict(kind='brush', mode=mode, done=set(), count=0, y=ly)
+        self.drag = dict(kind='brush', mode=mode, done=set(), count=0, y=ly, color=color)
         self.set_busy(True)
         try:
             self.apply_cells(cells)
@@ -4752,7 +4892,7 @@ class MapPage(Page):
             self.set_busy(False)
         d, self.drag = self.drag, None
         if d and d['count']:
-            self.commit(self.stroke_label(d['mode'], d['count'], ly).replace('Painted', 'Filled', 1))
+            self.commit(self.stroke_label(d['mode'], d['count'], ly, color).replace('Painted', 'Filled', 1))
         else:
             self.app.toast('Nothing to change there.', 'info')
         self.fill_preview = None
@@ -5052,7 +5192,7 @@ class MapPage(Page):
         """Cheap redraw during a stroke (objects image rebuilt at the end)."""
         v = self.view_data
         isl = v.isl
-        cols = isl.refresh()
+        cols = isl.take_dirty()
         self.cols_changed(cols, objects=True)
         from gui.maprender import render_objects
         v.objects = render_objects(isl, self.view_y if self.view_mode == 'layer' else None)
@@ -5246,13 +5386,19 @@ class MapPage(Page):
             self.after_edit()
 
     # ---------- hover / info ----------
+    @staticmethod
+    def block_at_name(isl, wx, y, wz, bid):
+        """A block's name, with its paint colour when it is painted."""
+        n = pi.cell_paint(isl.get_cell(wx, y, wz)) if y is not None and y != pi.NO_DATA else 0
+        return f'{pi.block_name(bid)}, painted {pi.PAINT_COLORS[n][0]}' if n else pi.block_name(bid)
+
     def hover_info(self, wx, wz, hit=None):
         v = self.view_data
         isl = v.isl
         if hit is not None and hit.y is not None:
             # 3D: the very block (or object) the pointer is on
             o = hit.obj
-            what = o.name if o else pi.block_name(hit.bid) if hit.bid is not None else ''
+            what = o.name if o else self.block_at_name(isl, hit.x, hit.y, hit.z, hit.bid) if hit.bid is not None else ''
             self.i_pos.setText(f'X {hit.x}   Y {hit.y}   Z {hit.z}   ·   {what}')
         else:
             col = isl.column(wx, wz)
@@ -5262,17 +5408,18 @@ class MapPage(Page):
                 self.i_obj.setText('')
                 return
             th, tid, fh, fid = col
+            ground = self.block_at_name(isl, wx, fh, wz, fid)
             if th != fh:
-                what = f'{pi.block_name(tid)} ({th - fh} deep) over {pi.block_name(fid)}'
+                what = f'{pi.block_name(tid)} ({th - fh} deep) over {ground}'
             else:
-                what = pi.block_name(fid)
+                what = ground
             if self.view_mode == 'layer':
                 y = self.view_y
                 st = isl.layer_state(wx, y, wz)
                 if st and st[0] == 'empty':
                     what = f'empty at Y {y}' + (f'  ·  {pi.block_name(tid)} {y - th} below' if th < y else '')
                 elif st:
-                    what = f'{"a placed object" if st[0] == "object" else pi.block_name(st[1])} at Y {y}'
+                    what = f'{"a placed object" if st[0] == "object" else self.block_at_name(isl, wx, y, wz, st[1])} at Y {y}'
                 self.i_pos.setText(f'X {wx}   Z {wz}   ·   {what}')
             else:
                 self.i_pos.setText(f'X {wx}   Y {fh}   Z {wz}   ·   {what}')
