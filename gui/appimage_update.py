@@ -56,6 +56,10 @@ def _request(url, accept):
     req.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.NoLessSafeRedirectPolicy)
     req.setRawHeader(b'Accept', accept)
     req.setRawHeader(b'User-Agent', f'PokopiaEditor/{VERSION_STR}'.encode())
+    # Qt's HTTP/2 can stall on large downloads; HTTP/1.1 is reliable for one big file.
+    req.setAttribute(QNetworkRequest.Http2AllowedAttribute, False)
+    # Fail after 30 s without any data rather than hang forever.
+    req.setTransferTimeout(30000)
     return req
 
 
@@ -154,11 +158,12 @@ class Updater(QObject):
         self.reply.finished.connect(self._finished)
 
     # ---------- download ----------
-    def _read(self):
+    def _read(self, reply=None):
+        reply = reply or self.reply
         try:
-            self.file.write(bytes(self.reply.readAll()))
+            self.file.write(bytes(reply.readAll()))
         except OSError as ex:
-            self.reply.abort()
+            reply.abort()
             self._error = str(ex)
 
     def _progress(self, got, total):
@@ -169,7 +174,7 @@ class Updater(QObject):
     def _finished(self):
         reply, self.reply = self.reply, None
         try:
-            self._read()
+            self._read(reply)
             self.file.close()
             err = getattr(self, '_error', None)
             if reply.error() != QNetworkReply.NetworkError.NoError:
