@@ -91,6 +91,7 @@ class App(QMainWindow):
         self.check_emulators()
         self.updates = UpdateChecker(self.settings, self)
         self.updates.found.connect(self.on_update)
+        from gui import appimage_update; appimage_update.install(self)  # Linux fork: AppImage self-update
         if persist:  # not in screenshot runs
             QTimer.singleShot(2500, self.updates.start)
             if self.settings.get('whats_new_seen') != VERSION_STR:

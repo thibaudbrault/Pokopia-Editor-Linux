@@ -1,4 +1,6 @@
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
+# Remembered so the self-updater can start the new AppImage with the user's own library path.
+export POKOPIA_USER_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/usr/lib/PokopiaEditor/PokopiaEditor" "$@"

@@ -58,7 +58,10 @@ jobs:
       - name: System libraries
         run: sudo apt-get update && sudo apt-get install -y libxcb-cursor0 libegl1 libfuse2
       - name: Build
-        run: bash packaging/linux/build-appimage.sh
+        run: |
+          # Read by the in-app updater (gui/appimage_update.py): a newer run number means a newer build.
+          printf '{"repo": "%s", "build": %s, "commit": "%s"}\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_NUMBER" "$(git rev-parse HEAD)" > build_info.json
+          bash packaging/linux/build-appimage.sh
       - uses: actions/upload-artifact@v4
         with:
           name: PokopiaEditor-AppImage
@@ -70,3 +73,7 @@ jobs:
           gh release view latest >/dev/null 2>&1 || \
             gh release create latest --title "Latest Linux build" --notes "AppImage built automatically from main."
           gh release upload latest dist/PokopiaEditor-x86_64.AppImage --clobber
+          # The in-app updater reads "Build N" from the notes and the version from the title.
+          version=$(python3 -c "import version; print(version.VERSION_STR)")
+          gh release edit latest --title "Pokopia Editor $version (build $GITHUB_RUN_NUMBER)" \
+            --notes "Build $GITHUB_RUN_NUMBER · version $version · commit $(git rev-parse --short HEAD). AppImage built automatically from main."

@@ -11,3 +11,4 @@ layouts/
 
 # 3D object models built from your own game files (pokopia_models.py)
 models_cache/
+build_info.json

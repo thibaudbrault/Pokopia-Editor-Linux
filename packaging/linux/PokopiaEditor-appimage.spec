@@ -6,7 +6,8 @@ a = Analysis(
     [os.path.join(ROOT, 'pokopia_gui.py')],
     pathex=[ROOT],
     datas=[(os.path.join(ROOT, 'data'), 'data'), (os.path.join(ROOT, 'mods'), 'mods'),
-           (os.path.join(ROOT, 'LICENSE'), '.')],
+           (os.path.join(ROOT, 'LICENSE'), '.')]
+          + ([(os.path.join(ROOT, 'build_info.json'), '.')] if os.path.exists(os.path.join(ROOT, 'build_info.json')) else []),
     hiddenimports=collect_submodules('gui'),
     excludes=['tkinter', 'unittest', 'pydoc', 'test'],
 )
