@@ -105,9 +105,15 @@ MT_DECLARE_MOD()
 #define SLOT_MAGIC    0x42414B50u    /* "PKAB" */
 
 /* ---------------------------------------------------------------- state */
+#ifdef PAP_SWITCH   /* all known when the patch is built (1.9.4: smaller code) */
+#define H (&PAP_HOST)
+#define M ((MtMod *)0)
+#define MAIN ((uint64_t)pap_main_base)
+#else
 static const MtHost *H;
 static MtMod *M;
 static uint64_t MAIN;
+#endif
 
 #ifdef PAP_SWITCH
 /* The Switch / emulator build (mods/play-as-pokemon/src/build_emulator.py) keeps these two where the Pokopia Editor's live controls
@@ -369,6 +375,7 @@ static Holds g_holds;   /* the player's own: its update and model setup only */
  * A Pokemon takes 4 to 21 MB (Alcremie 17). When one piece of it does not fit, the game's resource manager sets RES_FAILED, which nothing in the
  * game ever clears: its loader thread then runs in circles, and no Pokemon, resident or object loads again until a restart. That is
  * what players saw as "after Alcremie no other Pokemon shows" (reports of 2026-12-12, all at 4K; made to happen here 2026-12-13).
+ * 1.9.2: the pool gets the size Recompia meant to give it (see "a larger pool" below), so this is now the second line of defence.
  * So the mod looks before it asks: a package that is not loaded yet is requested only when the free blocks hold it and
  * GFX_SPARE_MB more (the game loads residents itself). When they do not, the player's last Pokemon is given back first (make_room).
  * The pool: [[[main + RES_MGR] + 0xF0] + 0x18] + 0x48B8 (the same in 2.0.1 and 3.0.0); its free blocks are a list of { offset, size,
@@ -426,6 +433,58 @@ static int hold_room(Hold *h, uint64_t mgr, uint32_t now) {
                 room, largest, form_name(h->form), need, GFX_SPARE_MB, piece, h->no_room == LOAD_STUCK ? ": the game ran out of it before and loads nothing any more" :
                 h->no_room ? ": not enough" : "");
     return !h->no_room;
+}
+
+/* ---------------------------------------------------------------- a larger pool (1.9.2)
+ * Game 3.0.0 fills more of the pool than 2.0.1 did, and at 4K a player's grown town used all of it while the world loaded, before this
+ * mod asked for anything (report of 2026-12-13: 0 MB free, RES_FAILED already set; Recompia issue 1302 is the same without a mod). Nothing
+ * was left for the mod to give back, so looking first (1.9.1) could only refuse.
+ * Recompia's pkp_gfx_heap.cpp wants the console's pool + 160 bytes per pixel above 1080p, 4652 MB at 4K, but stops at 4095 MB because the
+ * game's allocator might keep 32-bit offsets. It does not (read in the code, 2.0.1 and 3.0.0): block offsets and sizes are u64
+ * (main+0x17A5700 / 0x18EB9A0), what it returns is stored as 64 bits by every caller, and the pool's storage is set with a u64 size
+ * (main+0x114A734). Recompia's own graphics layer takes pools up to 1 TB. So the mod adds what was cut off, at two places that
+ * run once, at boot, right after Recompia's own hooks have written their sizes:
+ *   gfx_arena  the memory setup (x1 = the sizes): the arena all graphics pools come from, at +0x48. First: a pool alone would not fit.
+ *   gfx_pools  the graphics setup (x1 = the config): the general pool's size at +0x38, this pool's at +0x98.
+ * Only when both hold exactly what Recompia writes for a render size whose pool it cut off; anything else (a lower resolution, a
+ * Recompia that no longer cuts it off) is left alone. The render size comes from the general pool: + 56 bytes per pixel, whole MB. */
+#define MB              0x100000ull
+#define GENERAL_POOL    0x14C00000ull                                     /* the console's sizes */
+#define RT_POOL         (GAME_300 ? 0xE7400000ull : 0xDAC00000ull)
+#define ARENA           (GAME_300 ? 0x144407008ull : 0x137C07008ull)
+#define POOL_CAP        0xFFF00000ull                                     /* Recompia's limit */
+#define GENERAL_MAX_MB  333                                               /* + this many at 3840x2160, the largest render size it allows */
+static uint32_t g_pool_general_mb, g_pool_extra_mb;                       /* set by gfx_arena: what the general pool grew by, what this mod adds */
+/* The MB missing from the pool when Recompia made the general pool this many MB larger. 0: it was not cut off. */
+static uint32_t pool_missing_mb(uint64_t general_mb) {
+    if (!general_mb || general_mb > GENERAL_MAX_MB) return 0;
+    uint64_t want = RT_POOL + (general_mb * MB / 56 * 160 + MB - 1) / MB * MB;
+    return want > POOL_CAP ? (uint32_t)((want - POOL_CAP) / MB) : 0;
+}
+static int h_gfx_arena(MtHookCtx *c, void *u) {
+    (void)u;
+    uint64_t at = H->reg_get(c, 1) + 0x48, v = r64(at), least = ARENA + (POOL_CAP - RT_POOL);
+    if (g_pool_extra_mb || v <= least || (v - least) % MB) return MT_CONTINUE;
+    uint64_t general = (v - least) / MB;
+    uint32_t extra = pool_missing_mb(general);
+    if (!extra || H->mem_write(at, &(uint64_t){v + extra * MB}, 8) != MT_OK) return MT_CONTINUE;
+    g_pool_general_mb = (uint32_t)general, g_pool_extra_mb = extra;
+    return MT_CONTINUE;
+}
+static int h_gfx_pools(MtHookCtx *c, void *u) {
+    (void)u;
+    static int done;
+    uint64_t cfg = H->reg_get(c, 1), general = cfg ? r64(cfg + 0x38) : 0, rt = cfg ? r64(cfg + 0x98) : 0;
+    if (done || !g_pool_extra_mb) return MT_CONTINUE;
+    done = 1;
+    if (rt != POOL_CAP || general != GENERAL_POOL + g_pool_general_mb * MB) {
+        mt_logf(H, M, MT_LOG_WARN, "graphics memory: pools of %u and %u MB, not what was expected: left alone", (unsigned)(general / MB), (unsigned)(rt / MB));
+        return MT_CONTINUE;
+    }
+    w64(cfg + 0x98, rt + g_pool_extra_mb * MB);
+    mt_logf(H, M, MT_LOG_INFO, "graphics memory: the pool for textures and models is %u MB instead of %u, for this render resolution",
+            (unsigned)(rt / MB) + g_pool_extra_mb, (unsigned)(rt / MB));
+    return MT_CONTINUE;
 }
 #else
 #define NO_ROOM(h) 0
@@ -1966,6 +2025,50 @@ static int in_flight(void) {
     return E && motion_kind(r64(E + E_MOTION), &kind) && kind == INFO_FLYING;
 }
 
+/* 1.9.4: Pokemon move at 1.5 times their own speed and can sprint, at 2 times. Every form has its own walk and run speed in its
+   definition; most Pokemon run below the human's 350 cm a second (Corsola 70), and a slow one stays slower than a fast one. The game
+   copies the form's two speeds to the player at each form change (2.0.1 main+0x263B44, 3.0.0 main+0x289A2C) and reads them every frame.
+   Sprinting: the human has a sprint motion, which moves faster. A Pokemon has none and never sprinted, so its run speed is raised while
+   the sprint is on. It starts and ends as the human's (seen live 2026-12-13): a click of the left stick while moving starts it, another
+   click or letting go of the stick ends it.
+   Ditto's own forms (Surf, Rollout, Glide, Magnet Rise, the blob) are left as the game has them.
+   On land only: swimming and flying keep the Pokemon's own. A speed that is neither the form's own nor the last one set here was changed by
+   something else (another mod) and is left alone. */
+#define SPEED_MOVE   1.5f   /* walking and running, times the form's own */
+#define SPEED_SPRINT 2.0f
+#define SPRINT_STICK 0.3f
+#define HUMAN_UNDERWATER 0xD0   /* the list's "Ditto (human form, underwater sounds)" */
+static int speed_is(float v, float w) { return v - w < 0.5f && w - v < 0.5f; }
+static void speed_tick(uint64_t P) {
+    static uint32_t was;
+    static int sprint;
+    static uint16_t of;         /* the form `own` was read for */
+    static float own[2], set[2];   /* walk, run: the form's own, and the last ones written */
+    uint32_t b = g_prev_buttons, click = b & ~was & MT_PAD_LSTICK;
+    uint16_t cur = 0, form = atomic_load(&g_form);
+    uint8_t kind = 0;
+    float now[2], to[2];
+    was = b;
+    if (!form || !r16(P + P_FORM_NOW, &cur) || cur != form || game_form(cur) || cur == HUMAN_UNDERWATER) { sprint = 0; return; }
+    if (cur != of) {
+        uint64_t rec = def_record(cur), d = rec ? def_data(rec) : 0;
+        if (!d || !rd(d + DEF_WALK, &own[0], 4) || !rd(d + DEF_RUN, &own[1], 4)) return;
+        own[0] *= 100.0f, own[1] *= 100.0f, of = cur, set[0] = set[1] = -1.0f;
+        mt_logf(H, M, MT_LOG_INFO, "speed: %s walks at %.0f and runs at %.0f, here at %.0f and %.0f", form_name(cur), own[0], own[1],
+                own[0] * SPEED_MOVE, own[1] * SPEED_MOVE);
+    }
+    uint64_t t = r64(MAIN + ENTITY_TABLE), E = t ? r64(t + 0x58) : 0;
+    int land = !E || !motion_kind(r64(E + E_MOTION), &kind) || (kind != INFO_SWIMMING && kind != INFO_FLYING);
+    if (!land || g_menu || !stick_far(SPRINT_STICK)) sprint = 0;
+    else if (click && !(b & MT_PAD_ZL)) sprint = !sprint;
+    to[0] = own[0] * (land ? SPEED_MOVE : 1.0f), to[1] = own[1] * (!land ? 1.0f : sprint ? SPEED_SPRINT : SPEED_MOVE);
+    if (!rd(P + P_WALK, now, 8)) return;
+    for (int i = 0; i < 2; i++) {
+        if (speed_is(now[i], to[i]) || !(speed_is(now[i], own[i]) || speed_is(now[i], set[i]))) continue;
+        wf(P + P_WALK + 4 * i, to[i]), set[i] = to[i];
+    }
+}
+
 /* 1.7.13: Water sprays all three heights. The Water Gun's hit (FUN_71003694C0) answers 1 for any cell once the waterer's id is
    known (it does not tell whether anything got wet), so stopping at the first cell watered only the ground below the cell in
    front: a burning item lying in front of the player (user report 2026-12-02, a Rainbow Feather on sand) was never reached. */
@@ -3064,6 +3167,7 @@ static int h_player_tick(MtHookCtx *c, void *u) {   /* blr x8 near the top of th
 #ifndef PAP_SWITCH
     test_slot(P);
 #endif
+    speed_tick(P);
     if (!g_menu && atomic_load(&g_form) && atomic_load(&g_fly)) fly(P);
     if (!g_menu && atomic_load(&g_form) && atomic_load(&g_abilities)) abilities(P);
     else g_ab_phase = 0, g_ab_action = 0;
@@ -3195,6 +3299,19 @@ CAVE2_FN static int h_air_menu(MtHookCtx *c, void *u) {
     if (!P || H->reg_get(c, (int)REG_AIR_PLAYER) != P || !atomic_load(&g_form) || !atomic_load(&g_interact) || !in_flight()) return MT_CONTINUE;
     uint64_t w8 = H->reg_get(c, 8);
     if (w8 & BODY_AIR) H->reg_set(c, 8, w8 & ~(uint64_t)BODY_AIR);
+    return MT_CONTINUE;
+}
+
+/* 1.9.3, game 3.0.0 only: Remove Accessories while transformed. Beside a Pokemon that wears accessories the game offers, next to Talk,
+   to take them off (Y): the target finder main+0x447504 (2.0.1: FUN_71003FFA84), for a Pokemon one can talk to, asks the player's vfunc
+   0x100 (main+0x326314: form 2..1000, so transformed) and only for a human asks main+0x2E2CE0 (does it wear any) and sets the button
+   handler's flag +0x6C0. That flag shows the prompt and lets Y queue the talk (main+0x348B00, script 0x1575). The rest is a talk like any
+   other and needs no motion of the player. Found live 2026-12-13 (write watchpoint on the talk queue). Hook point: main+0x447D40
+   `cbz w0, ...` with w0 = that answer, x20 = the player: the local player as the mod's Pokemon counts as human there. */
+CAVE2_FN static int h_undress(MtHookCtx *c, void *u) {
+    (void)u;
+    uint64_t P = player();
+    if (P && H->reg_get(c, 20) == P && atomic_load(&g_form) && atomic_load(&g_interact)) H->reg_set(c, 0, 0);
     return MT_CONTINUE;
 }
 
@@ -3394,8 +3511,10 @@ MT_EXPORT int mod_init(const MtHost *host, MtMod *mod) {
         {"can_dive", h_can_dive},       {"flag_get", h_flag_get}, {"place_motion", h_place_motion},
         {"emote", h_emote},             {"remote_motion", h_remote_motion}, {"air_act", h_air_act},
         {"bag_motion", h_bag_motion},   {"elevator_out", h_elevator_out},
+        {"gfx_arena", h_gfx_arena},     {"gfx_pools", h_gfx_pools}, {"undress", h_undress},
     };
     for (size_t i = 0; i < sizeof hooks / sizeof hooks[0]; i++) {
+        if (hooks[i].fn == h_undress && strcmp(H->game_version, "3.0.0")) continue;   /* game 2.0.1 has no accessories */
         int rc = H->hook(M, hooks[i].point, hooks[i].fn, NULL);
         if (rc != MT_OK) {
             mt_logf(H, M, MT_LOG_ERROR, "cannot hook %s (%d)", hooks[i].point, rc);
@@ -3415,12 +3534,8 @@ MT_EXPORT int mod_init(const MtHost *host, MtMod *mod) {
  * every register, calls pap_hook_<point>(registers) and then, for MT_CONTINUE, runs the game's own instruction and goes on, or for
  * MT_HANDLED returns from the game's function. switch_host.c sets everything up at the first stop and calls pap_mod_start. */
 int pap_ready(void);
-void pap_mod_start(const MtHost *host) {
-    H = host, M = 0;
-    MAIN = H->module_base("main");
-    read_settings();
-}
-#define PAP_POINT(name, fn)     int pap_hook_##name(MtHookCtx *c) { return pap_ready() && MAIN ? fn(c, NULL) : MT_CONTINUE; }
+void pap_mod_start(void) { read_settings(); }
+#define PAP_POINT(name, fn)     int pap_hook_##name(MtHookCtx *c) { return pap_ready() ? fn(c, NULL) : MT_CONTINUE; }
 PAP_POINT(form_get, h_form_get)
 PAP_POINT(form_set, h_form_set)
 PAP_POINT(request_state, h_request_state)
@@ -3444,4 +3559,5 @@ PAP_POINT(remote_motion, h_remote_motion)
 PAP_POINT(air_act, h_air_act)
 PAP_POINT(bag_motion, h_bag_motion)
 CAVE3_FN PAP_POINT(elevator_out, h_elevator_out)   /* cave 1 is full */
+/* undress (3.0.0) is a few instructions in build_emulator.py (SMALL): small enough as it is */
 #endif
